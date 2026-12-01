@@ -1,9 +1,23 @@
-import { createClient } from "@/lib/supabase/server"
 import { createAdminClient } from "@/lib/supabase/server"
 import { createHash } from "crypto"
 
+// Every read here goes through the admin client, not the anon one.
+//
+// `calendars` has RLS on and no policies, so the anon client sees it as an
+// empty table: orderExists always answered false and findOrderCalendar always
+// answered null, whatever was really there. order_id is the primary key, so
+// once a number had been registered the gate concluded the row was missing,
+// tried to insert it, hit the unique violation and returned "Failed to create
+// account" — which meant an order number worked on exactly one browser, for
+// ever, and the device that claimed it kept working only on its cookie.
+//
+// This module is imported only by app/api/calendar/[calendarId]/auth/route.ts,
+// which runs on the server, so the service-role key stays out of the browser.
+// Opening `calendars` to anon instead would publish every buyer's order
+// number, which is the only secret the gate has.
+
 export async function verifyCalendarPassword(calendarId: string, orderId: string, password: string): Promise<boolean> {
-  const supabase = await createClient()
+  const supabase = createAdminClient()
 
   // Hash the password
   const passwordHash = createHash("sha256").update(password).digest("hex")
@@ -29,7 +43,7 @@ export async function verifyCalendarPassword(calendarId: string, orderId: string
  */
 export async function orderExists(calendarId: string, orderId: string): Promise<boolean> {
   try {
-    const supabase = await createClient()
+    const supabase = createAdminClient()
 
     const { data, error } = await supabase
       .from("calendars")
@@ -115,7 +129,7 @@ export async function createPasswordlessAccount(
 }
 
 export async function getCalendarByOrderId(orderId: string): Promise<string | null> {
-  const supabase = await createClient()
+  const supabase = createAdminClient()
 
   const { data, error } = await supabase.from("calendars").select("calendar_id").eq("order_id", orderId).maybeSingle()
 
@@ -132,7 +146,7 @@ export async function getCalendarByOrderId(orderId: string): Promise<string | nu
  */
 export async function findOrderCalendar(orderId: string): Promise<string | null> {
   try {
-    const supabase = await createClient()
+    const supabase = createAdminClient()
 
     const { data, error } = await supabase
       .from("calendars")
