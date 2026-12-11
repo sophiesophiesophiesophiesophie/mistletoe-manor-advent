@@ -7,9 +7,9 @@ import { orderExists, createPasswordlessAccount } from "@/lib/calendars/password
 const RATE_LIMIT_WINDOW_MINUTES = 10
 const RATE_LIMIT_MAX_ATTEMPTS = 5
 
-// How many distinct devices a single order code can be used on before we
-// assume it's being shared beyond one buyer (their own phone + laptop, plus
-// a little headroom) rather than passed around friends/family.
+// Past this many devices on one order code, the code is probably being shared
+// beyond one buyer (their own phone + laptop, plus a little headroom). It is a
+// reporting threshold, not a gate: going over it is logged, never refused.
 const MAX_DEVICES_PER_ORDER = 3
 const DEVICE_COOKIE_NAME = "doorly_device_id"
 
@@ -102,10 +102,10 @@ export async function POST(request: Request, { params }: { params: Promise<{ cal
       }
     }
 
-    // ── Device limit: stop one code being passed around friends/family ────────
+    // ── Device count: see when a code is being passed around ─────────────────
     // Identify this browser via a long-lived cookie (not IP — too noisy for
-    // legitimate buyers on mobile/shared wifi). A returning device on the
-    // same code always gets back in; only *new* devices count against the cap.
+    // legitimate buyers on mobile/shared wifi). This records how many devices
+    // a code reaches; it no longer refuses any of them. See below for why.
     let deviceId = cookieStore.get(DEVICE_COOKIE_NAME)?.value
     if (!deviceId) {
       deviceId = randomUUID()
@@ -134,21 +134,27 @@ export async function POST(request: Request, { params }: { params: Promise<{ cal
 
       if (deviceCountError) {
         // Fail open — same reasoning as the rate limit above.
-        console.error("[v0] Device limit check failed:", deviceCountError)
+        console.error("[v0] Device count check failed:", deviceCountError)
       } else if ((deviceCount || 0) >= MAX_DEVICES_PER_ORDER) {
-        return NextResponse.json(
-          {
-            error:
-              "This order number has reached its device limit. If this is you on a new device, please contact us for help.",
-          },
-          { status: 403 }
+        // Counted and logged, but never refused.
+        //
+        // The cap assumed a device cookie that survives between visits, and on
+        // some phones it does not — a buyer's single phone then looks like a
+        // new device every visit and spends a slot each time, so the cap locked
+        // out the paying customer it was meant to protect. Sharing a code costs
+        // a few pounds; shutting a buyer out of a calendar they paid for costs
+        // far more, and the cap cannot tell the two apart while the cookie is
+        // unreliable. The count stays as something to look at; the door stays
+        // open.
+        console.warn(
+          `[v0] Order ${normalizedOrderId} on ${calendarId} is now on device ${(deviceCount || 0) + 1}, over the soft limit of ${MAX_DEVICES_PER_ORDER}`
         )
-      } else {
-        const { error: deviceInsertError } = await supabase
-          .from("calendar_order_devices")
-          .insert({ calendar_id: calendarId, order_id: normalizedOrderId, device_id: deviceId })
-        if (deviceInsertError) console.error("[v0] Failed to record device:", deviceInsertError)
       }
+
+      const { error: deviceInsertError } = await supabase
+        .from("calendar_order_devices")
+        .insert({ calendar_id: calendarId, order_id: normalizedOrderId, device_id: deviceId })
+      if (deviceInsertError) console.error("[v0] Failed to record device:", deviceInsertError)
     }
 
     // Order exists or was just created, and this device is within the cap —
